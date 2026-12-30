@@ -31,6 +31,8 @@ async def main():
                 )
             ),
         ),
+        # Updates can exceed the 4 MB gRPC default
+        options=[("grpc.max_receive_message_length", 64 * 1024 * 1024)],
     ) as channel:
         stub = geyser_pb2_grpc.GeyserStub(channel)
 
@@ -53,7 +55,7 @@ async def main():
         async for response in stub.Subscribe(iter([request])):
             update_count += 1
 
-            if response.slot:
+            if response.HasField("slot"):
                 slot_info = response.slot
 
                 print(f"🎰 Slot Update #{update_count}")
@@ -64,8 +66,8 @@ async def main():
                     f"   Dead error: {slot_info.dead_error}"
                 )  # Reason why this slot failed/died (e.g. "TooManyShreds", "InvalidParent")
                 print("---")
-            else:
-                print(f"⚠️  Received non-slot update: {response}")
+            elif response.HasField("ping"):
+                print("🏓 Ping from the server, the stream is alive")
                 print("---")
 
 

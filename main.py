@@ -14,10 +14,14 @@ GEYSER_API_TOKEN = os.getenv("GEYSER_API_TOKEN")
 AUTH_TYPE = "x-token"  # or "basic"
 
 PUMP_PROGRAM_ID = Pubkey.from_string("6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P")
-PUMP_CREATE_PREFIX = struct.pack("<Q", 8576854823835016728)
+PUMP_CREATE_PREFIX = struct.pack("<Q", 8576854823835016728)  # legacy "create"
+PUMP_CREATE_V2_PREFIX = bytes([214, 144, 76, 236, 95, 139, 49, 180])  # "create_v2"
+
+# Position of the "user" account differs between the two instructions
+USER_ACCOUNT_INDEX = {PUMP_CREATE_PREFIX: 7, PUMP_CREATE_V2_PREFIX: 5}
 
 
-async def create_geyser_connection():
+def create_geyser_channel() -> grpc.aio.Channel:
     """Establish a secure connection to the Geyser endpoint."""
     if AUTH_TYPE == "x-token":
         auth = grpc.metadata_call_credentials(
@@ -31,15 +35,17 @@ async def create_geyser_connection():
         )
 
     creds = grpc.composite_channel_credentials(grpc.ssl_channel_credentials(), auth)
-    keepalive_options = [
+    # Keepalive pings stop idle connections from being closed
+    options = [
         ("grpc.keepalive_time_ms", 30000),
         ("grpc.keepalive_timeout_ms", 10000),
         ("grpc.keepalive_permit_without_calls", True),
         ("grpc.http2.min_time_between_pings_ms", 10000),
+        # Updates can exceed the 4 MB gRPC default
+        ("grpc.max_receive_message_length", 64 * 1024 * 1024),
     ]
 
-    channel = grpc.aio.secure_channel(GEYSER_ENDPOINT, creds, options=keepalive_options)
-    return geyser_pb2_grpc.GeyserStub(channel)
+    return grpc.aio.secure_channel(GEYSER_ENDPOINT, creds, options=options)
 
 
 def create_subscription_request():
@@ -51,8 +57,34 @@ def create_subscription_request():
     return request
 
 
+def get_all_account_keys(tx_info) -> list[bytes]:
+    """Return every account key of a transaction, in the order instructions index them.
+
+    Versioned (v0) transactions can load extra accounts from address lookup tables.
+    Those keys are not in the message: they come in the transaction metadata, and are
+    indexed after the message keys, writable ones first.
+    """
+    return [
+        *tx_info.transaction.message.account_keys,
+        *tx_info.meta.loaded_writable_addresses,
+        *tx_info.meta.loaded_readonly_addresses,
+    ]
+
+
+def get_all_instructions(tx_info) -> list:
+    """Return top-level and inner instructions.
+
+    Inner instructions matter because launch tools often create the token from
+    their own program, which calls pump.fun.
+    """
+    instructions = list(tx_info.transaction.message.instructions)
+    for inner in tx_info.meta.inner_instructions:
+        instructions.extend(inner.instructions)
+    return instructions
+
+
 def decode_create_instruction(ix_data: bytes, keys, accounts) -> dict:
-    """Decode a create instruction from transaction data."""
+    """Decode a create or create_v2 instruction from transaction data."""
     offset = 8  # Skip the 8-byte discriminator
 
     def get_account_key(index):
@@ -78,7 +110,7 @@ def decode_create_instruction(ix_data: bytes, keys, accounts) -> dict:
         offset += 32
         return value
 
-    # Parse instruction data according to pump.fun's create schema
+    # Both instructions start with the same four arguments
     name = read_string()
     symbol = read_string()
     uri = read_string()
@@ -92,7 +124,9 @@ def decode_create_instruction(ix_data: bytes, keys, accounts) -> dict:
         "mint": get_account_key(0),  # New token mint address
         "bonding_curve": get_account_key(2),  # Price discovery mechanism
         "associated_bonding_curve": get_account_key(3),  # Token account for curve
-        "user": get_account_key(7),  # Transaction signer
+        "user": get_account_key(
+            USER_ACCOUNT_INDEX[bytes(ix_data[:8])]
+        ),  # Transaction signer
     }
 
 
@@ -104,7 +138,27 @@ def print_token_info(info, signature):
     print(f"Bonding curve: {info['bonding_curve']}")
     print(f"Associated bonding curve: {info['associated_bonding_curve']}")
     print(f"Creator: {info['creator']}")
+    print(f"User: {info['user']}")
     print(f"Signature: {signature}")
+
+
+def process_transaction(tx_info) -> None:
+    """Print every token created in a transaction."""
+    keys = get_all_account_keys(tx_info)
+
+    for ix in get_all_instructions(tx_info):
+        # Quick check: is this a pump.fun create instruction?
+        if ix.data[:8] not in USER_ACCOUNT_INDEX:
+            continue
+        if keys[ix.program_id_index] != bytes(PUMP_PROGRAM_ID):
+            continue
+
+        try:
+            info = decode_create_instruction(ix.data, keys, ix.accounts)
+        except (IndexError, struct.error, UnicodeDecodeError) as e:
+            print(f"⚠️ Error decoding instruction: {e}")
+            continue
+        print_token_info(info, base58.b58encode(tx_info.signature).decode())
 
 
 async def monitor_pump():
@@ -114,51 +168,26 @@ async def monitor_pump():
     while True:
         try:
             print("📡 Connecting to Yellowstone gRPC...")
-            stub = await create_geyser_connection()
-            print("✅ Connected successfully!")
-            print("🔍 Monitoring for new Pump.fun token launches...")
-            print("-" * 50)
+            async with create_geyser_channel() as channel:
+                stub = geyser_pb2_grpc.GeyserStub(channel)
+                request = create_subscription_request()
+                print("🔍 Monitoring for new Pump.fun token launches...")
+                print("-" * 50)
 
-            request = create_subscription_request()
+                async for update in stub.Subscribe(iter([request])):
+                    # Only process transaction updates (the server also sends pings)
+                    if update.HasField("transaction"):
+                        process_transaction(update.transaction.transaction)
 
-            async for update in stub.Subscribe(iter([request])):
-                # Only process transaction updates
-                if not update.HasField("transaction"):
-                    continue
-
-                tx = update.transaction.transaction.transaction
-                msg = getattr(tx, "message", None)
-                if msg is None:
-                    continue
-
-                # Check each instruction in the transaction
-                for ix in msg.instructions:
-                    # Quick check: is this a pump.fun create instruction?
-                    if not ix.data.startswith(PUMP_CREATE_PREFIX):
-                        continue
-
-                    # Decode and display token information
-                    try:
-                        info = decode_create_instruction(
-                            ix.data, msg.account_keys, ix.accounts
-                        )
-                        signature = base58.b58encode(
-                            bytes(update.transaction.transaction.signature)
-                        ).decode()
-                        print_token_info(info, signature)
-                    except Exception as e:
-                        print(f"⚠️ Error decoding instruction: {e}")
-                        continue
-
-        except (grpc.RpcError, asyncio.CancelledError) as e:
-            error_name = type(e).__name__
-            print(f"\n❌ Connection lost ({error_name}). Reconnecting in 3 seconds...")
-            await asyncio.sleep(3)
-        except Exception as e:
-            print(
-                f"\n❌ An unexpected error occurred: {e}. Reconnecting in 3 seconds..."
-            )
-            await asyncio.sleep(3)
+            print("\n❌ Stream closed by the server. Reconnecting in 3 seconds...")
+        except grpc.RpcError as e:
+            print(f"\n❌ Connection lost ({e.code().name}: {e.details()}).")
+            if e.code() == grpc.StatusCode.UNAUTHENTICATED:
+                print(
+                    "   Check GEYSER_ENDPOINT and GEYSER_API_TOKEN in your .env file."
+                )
+            print("   Reconnecting in 3 seconds...")
+        await asyncio.sleep(3)
 
 
 if __name__ == "__main__":

@@ -4,7 +4,6 @@ import sys
 import grpc
 import base58
 import struct
-import math
 from typing import Optional, Dict, Any
 from decimal import Decimal, getcontext
 
@@ -20,7 +19,11 @@ GEYSER_API_TOKEN = os.getenv("GEYSER_API_TOKEN")
 
 getcontext().prec = 50
 
-MARKET_ADDRESS = "2wdankH7beNiLB5zJ2yCq9SnFFxQhDH3m1c4DurfqPvS" # Example address
+# Example pool: SOL-USDC. If you change the pool, change the decimals of its two
+# tokens as well: the pool account does not store them, and the price needs them.
+MARKET_ADDRESS = "HTvjzsfX3yU6BUodCjZ5vZkUrAxMDTrBs3CJaq43ashR"
+TOKEN_X_DECIMALS = 9  # SOL
+TOKEN_Y_DECIMALS = 6  # USDC
 SIGNIFICANT_PRICE_CHANGE_PCT = 0.001
 FORCE_PRINT_EVERY_N_UPDATES = 500
 MIN_BIN_MOVEMENT = 1
@@ -28,6 +31,7 @@ MIN_BIN_MOVEMENT = 1
 # Add tokens here as needed
 SPL_TOKEN_SYMBOLS = {
     "So11111111111111111111111111111111111111112": "SOL",
+    "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v": "USDC",
     # Add more as needed!
 }
 
@@ -38,59 +42,23 @@ def get_token_symbol(mint):
 
 def calculate_dlmm_price_actual(active_id: int, bin_step: int) -> float:
     """
-    Calculate the actual price for Meteora DLMM.
-    Formula: price = (1 + bin_step/10000)^active_id^decimal_adjustment
-    where decimal_adjustment is 10^(9 - 6) for WSOL and token decimals.
+    Calculate the price of one token X in token Y for a Meteora DLMM pool.
+
+    Formula: price = (1 + bin_step / 10000) ^ active_id * 10 ^ (decimals_x - decimals_y)
+    The first part is the price in the smallest units of both tokens. The second
+    part converts it to whole tokens.
     """
     try:
-        bin_step_decimal = bin_step / 10000.0
-        base = 1.0 + bin_step_decimal
-        if active_id == 0:
-            return 1.0
-        # For reasonable exponents
-        if abs(active_id) <= 500:
-            try:
-                return base**active_id / 10 ** (
-                    9 - 6
-                )  # Adjust for WSOL and token decimals
-            except OverflowError:
-                pass
-        log_base = math.log(base)
-        log_result = active_id * log_base
-        if log_result > 700:
-            return float("inf")
-        elif log_result < -700:
-            return 0.0
-        else:
-            return math.exp(log_result)
-    except Exception as e:
-        print(f"⚠️  Error calculating DLMM price: {e}")
-        return 1.0
+        raw_price = (1.0 + bin_step / 10000.0) ** active_id
+    except OverflowError:
+        return float("inf")
+    return raw_price * 10.0 ** (TOKEN_X_DECIMALS - TOKEN_Y_DECIMALS)
 
 
 def calculate_precise_price_decimal(active_id: int, bin_step: int) -> str:
-    try:
-        bin_step_decimal = Decimal(bin_step) / Decimal(10000)
-        base = Decimal(1) + bin_step_decimal
-        if active_id == 0:
-            return "1.0"
-        try:
-            result = base**active_id / 10 ** (
-                9 - 6
-            )  # Adjust for WSOL and token decimals
-            return str(result)
-        except:
-            ln_base = base.ln()
-            ln_result = Decimal(active_id) * ln_base
-            if ln_result > Decimal(230):
-                return "inf"
-            elif ln_result < Decimal(-230):
-                return "~0"
-            else:
-                return str(ln_result.exp())
-    except Exception as e:
-        print(f"⚠️  Error in decimal price calculation: {e}")
-        return "1.0"
+    """Same formula as above, with 50 significant digits."""
+    raw_price = (1 + Decimal(bin_step) / Decimal(10000)) ** active_id
+    return str(raw_price * Decimal(10) ** (TOKEN_X_DECIMALS - TOKEN_Y_DECIMALS))
 
 
 def should_print_update(
@@ -236,7 +204,7 @@ def parse_meteora_dlmm_account_data(data: bytes) -> Optional[Dict[str, Any]]:
             protocol_fee, offset = parse_protocol_fee(data, offset)
             pool_data["protocol_fee"] = protocol_fee
         return pool_data
-    except Exception as e:
+    except Exception:
         return None
 
 
@@ -279,6 +247,8 @@ async def monitor_meteora_pool_price(market_address: str):
                 )
             ),
         ),
+        # Updates can exceed the 4 MB gRPC default
+        options=[("grpc.max_receive_message_length", 64 * 1024 * 1024)],
     ) as channel:
         stub = geyser_pb2_grpc.GeyserStub(channel)
         request = geyser_pb2.SubscribeRequest(
@@ -289,9 +259,9 @@ async def monitor_meteora_pool_price(market_address: str):
             },
             commitment=geyser_pb2.CommitmentLevel.PROCESSED,
         )
-        print(f"🚀 Meteora DLMM Smart Price Monitor")
+        print("🚀 Meteora DLMM Smart Price Monitor")
         print(f"📍 Pool Address: {market_address}")
-        print(f"🔍 Filtering Rules:")
+        print("🔍 Filtering Rules:")
         print(f"   • Price change ≥ {SIGNIFICANT_PRICE_CHANGE_PCT}%")
         print(f"   • Bin movement ≥ {MIN_BIN_MOVEMENT} bins")
         print(f"   • Force update every {FORCE_PRINT_EVERY_N_UPDATES} updates")
@@ -305,7 +275,7 @@ async def monitor_meteora_pool_price(market_address: str):
         skipped_count = 0
 
         async for response in stub.Subscribe(iter([request])):
-            if response.account:
+            if response.HasField("account"):
                 update_count += 1
                 account_info = response.account
                 if account_info.account.data:
@@ -344,7 +314,7 @@ async def monitor_meteora_pool_price(market_address: str):
                                 )
                                 skipped_count = 0
                             print(f"📮 Account: {account_pubkey}")
-                            print(f"\n🎯 DLMM Pool State:")
+                            print("\n🎯 DLMM Pool State:")
                             print(f"   Active Bin ID: {active_id:,}")
                             print(
                                 f"   Bin Step: {bin_step} bps ({bin_step / 100:.2f}%)"
@@ -354,30 +324,18 @@ async def monitor_meteora_pool_price(market_address: str):
                             mint_y = pool_data.get("token_y_mint", "")
                             sym_x = get_token_symbol(mint_x)
                             sym_y = get_token_symbol(mint_y)
-                            print(f"\n🪙 Token Pair:")
+                            print("\n🪙 Token Pair:")
                             print(f"   Token X (Base): {sym_x} [{mint_x}]")
                             print(f"   Token Y (Quote): {sym_y} [{mint_y}]")
                             # High precision price
                             precise_price = calculate_precise_price_decimal(
                                 active_id, bin_step
                             )
-                            # Detect SOL side
-                            sol_mint = "So11111111111111111111111111111111111111112"
-                            showline = ""
-                            if mint_x == sol_mint:
-                                showline = f"💰 1 {sym_y} = {format_price_display(current_price)} SOL"
-                            elif mint_y == sol_mint:
-                                if current_price == 0:
-                                    showline = f"💰 1 {sym_x} = ∞ SOL"
-                                else:
-                                    showline = f"💰 1 {sym_x} = {format_price_display(1 / current_price)} SOL"
-                            else:
-                                showline = f"💰 1 {sym_y} = {format_price_display(current_price)} {sym_x}"
+                            showline = f"💰 1 {sym_x} = {format_price_display(current_price)} {sym_y}"
                             print(f"\n{showline}")
-                            if precise_price not in ["inf", "~0"]:
-                                print(f"   High Precision: {precise_price}")
+                            print(f"   High Precision: {precise_price}")
                             print(
-                                f"\n🧮 Formula: (1 + {bin_step}/10000)^{active_id} = {1 + bin_step / 10000:.8f}^{active_id}"
+                                f"\n🧮 Formula: (1 + {bin_step}/10000)^{active_id} * 10^({TOKEN_X_DECIMALS} - {TOKEN_Y_DECIMALS})"
                             )
                             # Calculate and show changes
                             if (
@@ -388,7 +346,7 @@ async def monitor_meteora_pool_price(market_address: str):
                                 price_change = current_price - last_price
                                 price_change_pct = (price_change / last_price) * 100
                                 direction = "📈" if price_change > 0 else "📉"
-                                print(f"\n📊 Changes Since Last Update:")
+                                print("\n📊 Changes Since Last Update:")
                                 print(
                                     f"   Price: {direction} {format_price_display(abs(price_change))} ({price_change_pct:+.6f}%)"
                                 )
@@ -408,7 +366,7 @@ async def monitor_meteora_pool_price(market_address: str):
                                 protocol_fee.get("amount_x", 0) > 0
                                 or protocol_fee.get("amount_y", 0) > 0
                             ):
-                                print(f"\n💸 Protocol Fees:")
+                                print("\n💸 Protocol Fees:")
                                 print(f"   X: {protocol_fee.get('amount_x', 0):,}")
                                 print(f"   Y: {protocol_fee.get('amount_y', 0):,}")
                             print("-" * 100)
@@ -436,12 +394,12 @@ async def main():
         print(f"❌ Invalid address: {e}")
         sys.exit(1)
     # Test the price calculation with example data
-    print(f"\n🧪 Testing Price Calculation:")
-    print(f"   Example: activeId=-47, binStep=100")
+    print("\n🧪 Testing Price Calculation:")
+    print("   Example: activeId=-47, binStep=100")
     test_price = calculate_dlmm_price_actual(-47, 100)
     print(f"   Result: {test_price:.8f}")
     print()
-    print(f"🔧 Filter Settings (you can modify these at the top of the file):")
+    print("🔧 Filter Settings (you can modify these at the top of the file):")
     print(f"   SIGNIFICANT_PRICE_CHANGE_PCT = {SIGNIFICANT_PRICE_CHANGE_PCT}%")
     print(f"   MIN_BIN_MOVEMENT = {MIN_BIN_MOVEMENT}")
     print(f"   FORCE_PRINT_EVERY_N_UPDATES = {FORCE_PRINT_EVERY_N_UPDATES}")
