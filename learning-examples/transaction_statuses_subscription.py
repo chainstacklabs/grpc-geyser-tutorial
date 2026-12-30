@@ -51,6 +51,8 @@ async def main():
                 )
             ),
         ),
+        # Updates can exceed the 4 MB gRPC default
+        options=[("grpc.max_receive_message_length", 64 * 1024 * 1024)],
     ) as channel:
         stub = geyser_pb2_grpc.GeyserStub(channel)
 
@@ -93,10 +95,8 @@ async def main():
                 print(f"   Index: {tx_status_info.index}")
                 print(f"   Status: {'Failed' if has_error else 'Success'}")
                 print("---")
-            else:
-                print(
-                    f"⚠️  Received non-transaction_status update: {type(response).__name__}"
-                )
+            elif response.HasField("ping"):
+                print("🏓 Ping from the server, the stream is alive")
                 print("---")
 
 

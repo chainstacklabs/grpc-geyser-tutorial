@@ -24,10 +24,10 @@ async def main():
     without missing events.
 
     It is a reconnection-recovery mechanism, NOT a historical backfill. The
-    server keeps only a small ring buffer of recent slots (roughly the last ~100
-    slots, about a minute, on shared nodes). Requesting a from_slot older than
-    the buffer returns OUT_OF_RANGE with the oldest available slot. Dedicated
-    nodes can be configured with a larger buffer.
+    server keeps only a buffer of recent slots: plan for the last ~100 slots (under
+    a minute) on shared nodes. Some servers keep more, and SubscribeReplayInfo
+    returns the oldest slot available. Requesting a from_slot older than the
+    buffer returns OUT_OF_RANGE.
 
     For arbitrary historical data, use the JSON-RPC methods (getBlock,
     getSignaturesForAddress, getTransaction) instead of from_slot.
@@ -42,34 +42,18 @@ async def main():
                 )
             ),
         ),
+        # Updates can exceed the 4 MB gRPC default
+        options=[("grpc.max_receive_message_length", 64 * 1024 * 1024)],
     ) as channel:
         stub = geyser_pb2_grpc.GeyserStub(channel)
 
-        # First, get the current slot by subscribing briefly
+        # First, get the current slot
         print("📍 Getting current network slot...")
-        current_slot = None
-
-        try:
-            # Try Ping first
-            ping_request = geyser_pb2.PingRequest()
-            ping_response = await stub.Ping(ping_request)
-            current_slot = ping_response.slot
-            print(f"   Current slot from Ping: {current_slot}")
-        except Exception:
-            # If Ping doesn't work, get it from a brief subscription
-            temp_request = geyser_pb2.SubscribeRequest(
-                slots={"temp": geyser_pb2.SubscribeRequestFilterSlots()},
-                commitment=geyser_pb2.CommitmentLevel.PROCESSED,
-            )
-            async for response in stub.Subscribe(iter([temp_request])):
-                if response.slot:
-                    current_slot = response.slot.slot
-                    print(f"   Current slot from stream: {current_slot}")
-                    break
-
-        if not current_slot:
-            print("   ⚠️  Could not get current slot")
-            return
+        slot_response = await stub.GetSlot(
+            geyser_pb2.GetSlotRequest(commitment=geyser_pb2.CommitmentLevel.PROCESSED)
+        )
+        current_slot = slot_response.slot
+        print(f"   Current slot: {current_slot}")
 
         # Start within the replay buffer. The buffer is small (~100 slots on
         # shared nodes), so use a conservative offset. Older than the buffer
@@ -101,7 +85,7 @@ async def main():
 
         try:
             async for response in stub.Subscribe(iter([request])):
-                if response.slot:
+                if response.HasField("slot"):
                     slot_count += 1
 
                     if first_slot is None:
@@ -111,7 +95,9 @@ async def main():
                     # Show progress every 100 slots
                     if slot_count % 100 == 0:
                         current = response.slot.slot
-                        progress = ((current - first_slot) / (current_slot - first_slot)) * 100
+                        progress = (
+                            (current - first_slot) / (current_slot - first_slot)
+                        ) * 100
                         print(f"📊 Progress: {slot_count} slots processed")
                         print(f"   Current slot: {current}")
                         print(f"   Catching up: {progress:.1f}% complete")
@@ -126,18 +112,14 @@ async def main():
                         break
 
         except grpc.RpcError as e:
-            if "not available" in str(e.details()):
+            if e.code() == grpc.StatusCode.OUT_OF_RANGE:
                 # The requested slot fell outside the replay buffer
-                import re
-                match = re.search(r"last available: (\d+)", str(e.details()))
-                if match:
-                    oldest = int(match.group(1))
-                    depth = current_slot - oldest
-                    print(f"❌ Requested slot {from_slot} is outside the replay buffer")
-                    print(f"   Oldest available slot: {oldest}")
-                    print(f"   Buffer depth: ~{depth} slots (~{depth * 0.4 / 60:.1f} minutes)")
-                    print("\n💡 from_slot only covers the recent buffer. For older data,")
-                    print("   use JSON-RPC (getBlock / getSignaturesForAddress / getTransaction).")
+                print(f"❌ Slot {from_slot} is outside the replay buffer")
+                print(f"   Server message: {e.details()}")
+                print("\n💡 from_slot only covers the recent buffer. For older data,")
+                print(
+                    "   use JSON-RPC (getBlock / getSignaturesForAddress / getTransaction)."
+                )
             else:
                 print(f"❌ Error: {e.code()} - {e.details()}")
 

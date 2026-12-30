@@ -33,6 +33,8 @@ async def main():
                 )
             ),
         ),
+        # Updates can exceed the 4 MB gRPC default
+        options=[("grpc.max_receive_message_length", 64 * 1024 * 1024)],
     ) as channel:
         stub = geyser_pb2_grpc.GeyserStub(channel)
 
@@ -46,7 +48,10 @@ async def main():
                     failed=False,  # Exclude failed transactions
                     account_include=[],  # Use this to ensure that ANY account is included
                     account_exclude=[],  # Use this to exclude specific accounts
-                    account_required=[WHIRLPOOL_PROGRAM_ID, RAYDIUM_CONCENTRATED_LIQ_PROGRAM_ID],  # Use this to ensure ALL accounts in the array are included
+                    account_required=[
+                        WHIRLPOOL_PROGRAM_ID,
+                        RAYDIUM_CONCENTRATED_LIQ_PROGRAM_ID,
+                    ],  # Use this to ensure ALL accounts in the array are included
                 )
             },
             commitment=geyser_pb2.CommitmentLevel.PROCESSED,
@@ -60,7 +65,7 @@ async def main():
         async for response in stub.Subscribe(iter([request])):
             update_count += 1
 
-            if response.transaction:
+            if response.HasField("transaction"):
                 tx_info = response.transaction
 
                 print(f"💸 Transaction Update #{update_count}")
@@ -69,8 +74,8 @@ async def main():
                 )
                 print(f"   Slot: {tx_info.slot}")
                 print("---")
-            else:
-                print(f"⚠️  Received non-transaction update: {response}")
+            elif response.HasField("ping"):
+                print("🏓 Ping from the server, the stream is alive")
                 print("---")
 
 
